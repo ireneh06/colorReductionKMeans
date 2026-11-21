@@ -1,25 +1,22 @@
-﻿using System;
-using System.Collections.Generic;
-using System.Text;
-using _42Entwickler.ImageLib;
+﻿using _42Entwickler.ImageLib;
 
 namespace ColorReductionKMeans;
 
-
-public class ImageManager
+/// <summary>
+/// Loads the sample images and creates color-reduced versions of them.
+/// Owns all images it loads or creates and releases them in <see cref="Dispose"/>.
+/// </summary>
+public sealed class ImageManager : IDisposable
 {
-    private readonly List<Image> imageList = new();
-    private int currentImageIndex = -1;
-    public KMeans kmeans;
+    /// <summary>Smallest allowed number of colors.</summary>
+    public const int MinColors = 1;
 
-    private byte[,,] imageData; //original Bilddata [width,height,channel]
-    private byte[,,] newImageData;
-    public byte[,] flatImageData; //flatted Daten [width*height,channel]
+    /// <summary>Largest allowed number of colors. Adjust here to allow more.</summary>
+    public const int MaxColors = 256;
 
-    //Ordner "img" liegt neben der .exe (Bilder: "In Ausgabeverzeichnis kopieren")
-    private readonly string imgFolder = Path.Combine(AppContext.BaseDirectory, "img");
+    private const int Channels = 3; // r, g, b
 
-    private readonly string[] picName =
+    private static readonly string[] PictureNames =
     {
         "african-lion-2888519_1920.jpg",
         "dog-3277416_1920.jpg",
@@ -30,81 +27,160 @@ public class ImageManager
         "zebra-163052_1920.jpg"
     };
 
+    // "img" folder is located next to the .exe (images: "Copy to output directory")
+    private readonly string _imgFolder = Path.Combine(AppContext.BaseDirectory, "img");
+
+    private readonly List<Image> _images = new();
+
+    // Full file path of each loaded image (same order as _images)
+    private readonly List<string> _paths = new();
+    private int _currentIndex = -1;
+
+    // Last created result image; disposed when the next one is created
+    private Image? _resultImage;
+
     /// <summary>
-    /// Creates List of given Images
+    /// Loads all sample images from the img folder.
+    /// Calling it again reloads the list instead of adding the images twice.
     /// </summary>
-    public void CreateList()
+    /// <exception cref="FileNotFoundException">An image file is missing in the img folder.</exception>
+    public void LoadImages()
     {
-        foreach (string name in picName)
+        DisposeImages();
+
+        foreach (string name in PictureNames)
         {
-            //get image from file and add to list
-            imageList.Add(Image.FromFile(Path.Combine(imgFolder, name)));
+            string path = Path.Combine(_imgFolder, name);
+            _images.Add(Image.FromFile(path));
+            _paths.Add(path);
         }
+
+        _currentIndex = -1;
     }
 
     /// <summary>
-    /// display new Image
+    /// Switches to the next image (wraps around after the last one).
     /// </summary>
-    /// <returns>current Image</returns>
-    public Image NewImage()
+    /// <returns>The current image (owned by the ImageManager, do not dispose).</returns>
+    /// <exception cref="InvalidOperationException">No images have been loaded.</exception>
+    public Image NextImage()
     {
-        if (currentImageIndex == picName.Length - 1)
-            currentImageIndex = -1;
-        //Increase count before use
-        return imageList[++currentImageIndex];
+        if (_images.Count == 0)
+            throw new InvalidOperationException("No images loaded. Call LoadImages first.");
+
+        _currentIndex = (_currentIndex + 1) % _images.Count;
+        return _images[_currentIndex];
     }
 
     /// <summary>
-    /// Makes image of newImageData
+    /// Adds an image from the given file and makes it the current image.
     /// </summary>
-    /// <param name="number">number of colors</param>
-    /// <returns>New Altered Picture</returns>
-    public Image MakeImage(string number)
+    /// <param name="path">Full path of the image file.</param>
+    /// <returns>The added image (owned by the ImageManager, do not dispose).</returns>
+    /// <exception cref="InvalidDataException">The file is not a valid image.</exception>
+    public Image AddImage(string path)
     {
+        Image image;
         try
         {
-            //convert string colorcount to int
-            int colorCount = int.Parse(number);
-            ConvertArray(colorCount);
-            //get newImageData
-            newImageData = kmeans.newImageData;
-            return ArrayImage.CreateImage(newImageData);
+            image = Image.FromFile(path);
         }
-        catch (FormatException) //if no valid number is put into the TextBox
+        catch (OutOfMemoryException)
         {
-            return imageList[currentImageIndex];
+            // Image.FromFile throws OutOfMemoryException for unsupported or corrupt files
+            throw new InvalidDataException("The selected file is not a valid image.");
         }
+
+        _images.Add(image);
+        _paths.Add(path);
+        _currentIndex = _images.Count - 1;
+        return image;
     }
 
     /// <summary>
-    /// Converts Array to flatImageData[pixelcount,channel]
-    /// executes KMeans.Programm
+    /// Creates a color-reduced version of the current image.
     /// </summary>
-    /// <param name="colorCount">number of colors</param>
-    public void ConvertArray(int colorCount)
+    /// <param name="colorCount">Number of colors, between MinColors and MaxColors.</param>
+    /// <returns>
+    /// The reduced image, or null if no image has been selected yet.
+    /// The image is owned by the ImageManager and must not be disposed by the caller.
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException">colorCount is outside the allowed range.</exception>
+    public Image? CreateReducedImage(int colorCount)
     {
-        //current picture read as [,,] and saved as imageData  [width,height,channel]
-        imageData = ArrayImage.ReadAs3DArray(Path.Combine(imgFolder, picName[currentImageIndex]));
+        if (_currentIndex < 0) return null;
+
+        if (colorCount < MinColors || colorCount > MaxColors)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(colorCount), $"Must be between {MinColors} and {MaxColors}.");
+        }
+
+        byte[,,] reduced = ReduceColors(colorCount);
+
+        // Release the previous result before replacing it (prevents a memory leak)
+        _resultImage?.Dispose();
+        _resultImage = ArrayImage.CreateImage(reduced);
+        return _resultImage;
+    }
+
+    /// <summary>
+    /// Reads the current picture from disk, flattens it and runs K-Means on it.
+    /// </summary>
+    /// <returns>The color-reduced image as [width, height, channel].</returns>
+    private byte[,,] ReduceColors(int colorCount)
+    {
+        // Read the current picture as [width, height, channel]
+        byte[,,] imageData = ArrayImage.ReadAs3DArray(_paths[_currentIndex]);
+
+        byte[,] flatImageData = Flatten(imageData);
+
+        var kMeans = new KMeans(colorCount, flatImageData, imageData);
+        kMeans.Run();
+        return kMeans.NewImageData;
+    }
+
+    /// <summary>
+    /// Converts [width, height, channel] into [pixelCount, channel].
+    /// The pixel order (x first, then y) must match KMeans.WriteResultImage.
+    /// </summary>
+    private static byte[,] Flatten(byte[,,] imageData)
+    {
         int width = imageData.GetLength(0);
         int height = imageData.GetLength(1);
-        //convert in [,] flatImageData
-        flatImageData = new byte[height * width, 3];
+        var flat = new byte[width * height, Channels];
 
-        int index = 0; //Pixelnumbering
-        for (int i = 0; i < width; i++)
+        int index = 0; // pixel numbering
+        for (int x = 0; x < width; x++)
         {
-            for (int j = 0; j < height; j++)
+            for (int y = 0; y < height; y++, index++)
             {
-                for (int c = 0; c < 3; c++)
-                {
-                    flatImageData[index, c] = imageData[i, j, c]; //convert to flat array
-                }
-                index++;
+                for (int ch = 0; ch < Channels; ch++)
+                    flat[index, ch] = imageData[x, y, ch];
             }
         }
 
-        //class KMeans
-        kmeans = new KMeans(colorCount, flatImageData, imageData);
-        kmeans.KMeansProgram();
+        return flat;
+    }
+
+    /// <summary>
+    /// Disposes and clears the loaded images and the last result.
+    /// </summary>
+    private void DisposeImages()
+    {
+        foreach (Image image in _images) image.Dispose();
+        _images.Clear();
+        _paths.Clear();
+
+        _resultImage?.Dispose();
+        _resultImage = null;
+    }
+
+    /// <summary>
+    /// Releases all loaded and created images.
+    /// </summary>
+    public void Dispose()
+    {
+        DisposeImages();
     }
 }

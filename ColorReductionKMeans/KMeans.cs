@@ -1,225 +1,209 @@
-﻿using System;
-using System.Collections.Generic;
-using System.Text;
+﻿namespace ColorReductionKMeans;
 
-namespace ColorReductionKMeans;
-
-
+/// <summary>
+/// Reduces the number of colors of an image using K-Means clustering in RGB space.
+/// </summary>
 public class KMeans
 {
-    public int Colorcount;
-    //List with Datatype Cluster
-    public List<Cluster> clusters = new();
-    public int Iterations = 15;
-    public byte[,] ImageData;
-    public byte[,,] newImageData;
-    //List of each pixel in [r,g,b]
-    public List<byte[]> DataPoints = new();
+    private const int Channels = 3; // r, g, b
 
+    /// <summary>Maximum number of K-Means iterations.</summary>
+    private const int MaxIterations = 15;
+
+    private readonly int _colorCount;
+    private readonly byte[,] _imageData; // flattened source pixels [pixelIndex, channel]
+
+    /// <summary>Result image: [width, height, channel].</summary>
+    public byte[,,] NewImageData { get; }
+
+    /// <param name="colorCount">Number of colors (clusters) in the result image.</param>
+    /// <param name="imageData">Flattened source pixels [pixelIndex, channel].</param>
+    /// <param name="oldImageData">Original image [width, height, channel], only used for its size.</param>
     public KMeans(int colorCount, byte[,] imageData, byte[,,] oldImageData)
     {
-        Colorcount = colorCount;
-        ImageData = imageData;
-        //eigenes Array (Kopie), damit das Original nicht überschrieben wird
-        newImageData = new byte[oldImageData.GetLength(0), oldImageData.GetLength(1), 3];
+        ArgumentOutOfRangeException.ThrowIfLessThan(colorCount, 1);
+        ArgumentOutOfRangeException.ThrowIfZero(imageData.GetLength(0));
+
+        _colorCount = colorCount;
+        _imageData = imageData;
+
+        // Separate array so the original image data is not overwritten
+        NewImageData = new byte[oldImageData.GetLength(0), oldImageData.GetLength(1), Channels];
     }
 
     /// <summary>
-    /// Main Programm
+    /// Runs the clustering and writes the reduced image into <see cref="NewImageData"/>.
     /// </summary>
-    public void KMeansProgram()
+    public void Run()
     {
-        //Add cluster to List
-        CreateCluster();
+        int pixelCount = _imageData.GetLength(0);
+        int[,] centroids = InitCentroidsPlusPlus(pixelCount, new Random());
+        var assignment = new int[pixelCount]; // index of the nearest centroid per pixel
 
-        //allocate Datapoints to cluster
-        GetCluster();
-
-        //KMeans Iteration
-        for (int i = 0; i < Iterations; i++)
+        for (int iteration = 0; iteration < MaxIterations; iteration++)
         {
-            //Move centroids to Center
-            foreach (Cluster cluster in clusters) cluster.MoveCentroids();
+            AssignPixels(centroids, assignment);
 
-            //clear ImagePoints
-            foreach (Cluster cluster in clusters) cluster.ImagePoints.Clear();
-
-            //set new Imagepoints to Centroid
-            GetCluster();
+            // Converged: centroids did not move, further iterations change nothing
+            if (!UpdateCentroids(centroids, assignment)) break;
         }
 
-        GetNewImageData();
+        WriteResultImage(centroids, assignment);
     }
 
     /// <summary>
-    /// Assign rgb values of Centroid to each dataPoint
-    /// convert DataPoints back to [,,] array
+    /// K-Means++ initialization: the first centroid is a random pixel, each further one is
+    /// drawn with a probability proportional to its squared distance to the nearest centroid
+    /// already chosen. This spreads the start colors and avoids duplicates.
     /// </summary>
-    public void GetNewImageData()
+    private int[,] InitCentroidsPlusPlus(int pixelCount, Random random)
     {
-        foreach (var dataPoint in DataPoints)
+        var centroids = new int[_colorCount, Channels];
+
+        // Squared distance of each pixel to its nearest centroid chosen so far
+        var minDistance = new long[pixelCount];
+        Array.Fill(minDistance, long.MaxValue);
+
+        int chosen = random.Next(pixelCount);
+        SetCentroidFromPixel(centroids, 0, chosen);
+
+        for (int c = 1; c < _colorCount; c++)
         {
-            foreach (var cluster in clusters)
+            // Only the centroid added last can change the nearest distance
+            int cr = centroids[c - 1, 0], cg = centroids[c - 1, 1], cb = centroids[c - 1, 2];
+
+            Parallel.For(0, pixelCount, i =>
             {
-                if (cluster.ImagePoints.Contains(dataPoint))
+                int dr = _imageData[i, 0] - cr;
+                int dg = _imageData[i, 1] - cg;
+                int db = _imageData[i, 2] - cb;
+                long distance = dr * dr + dg * dg + db * db;
+                if (distance < minDistance[i]) minDistance[i] = distance;
+            });
+
+            chosen = PickWeightedPixel(minDistance, random);
+            SetCentroidFromPixel(centroids, c, chosen);
+        }
+
+        return centroids;
+    }
+
+    /// <summary>
+    /// Draws a pixel index with a probability proportional to its weight.
+    /// Falls back to a uniform draw if all weights are zero
+    /// (the image has fewer than k distinct colors).
+    /// </summary>
+    private static int PickWeightedPixel(long[] weights, Random random)
+    {
+        long total = 0;
+        foreach (long weight in weights) total += weight;
+
+        if (total == 0) return random.Next(weights.Length);
+
+        // Pick the pixel where the running sum passes the random target
+        double target = random.NextDouble() * total;
+        long cumulative = 0;
+        for (int i = 0; i < weights.Length; i++)
+        {
+            cumulative += weights[i];
+            if (cumulative >= target) return i;
+        }
+
+        return weights.Length - 1;
+    }
+
+    /// <summary>
+    /// Copies the color of a pixel into the given centroid.
+    /// </summary>
+    private void SetCentroidFromPixel(int[,] centroids, int centroidIndex, int pixelIndex)
+    {
+        for (int ch = 0; ch < Channels; ch++)
+            centroids[centroidIndex, ch] = _imageData[pixelIndex, ch];
+    }
+
+    /// <summary>
+    /// Assigns each pixel to its nearest centroid (in parallel).
+    /// The squared distance is sufficient for comparison, so no Math.Sqrt is needed.
+    /// </summary>
+    private void AssignPixels(int[,] centroids, int[] assignment)
+    {
+        Parallel.For(0, assignment.Length, i =>
+        {
+            int r = _imageData[i, 0], g = _imageData[i, 1], b = _imageData[i, 2];
+            int nearest = 0, minDistance = int.MaxValue;
+
+            for (int c = 0; c < _colorCount; c++)
+            {
+                int dr = r - centroids[c, 0];
+                int dg = g - centroids[c, 1];
+                int db = b - centroids[c, 2];
+                int distance = dr * dr + dg * dg + db * db;
+
+                if (distance < minDistance)
                 {
-                    for (int i = 0; i < 3; i++)
-                    {
-                        dataPoint[i] = cluster.Centroid[i];
-                    }
-                    break;
+                    minDistance = distance;
+                    nearest = c;
                 }
             }
+
+            assignment[i] = nearest;
+        });
+    }
+
+    /// <summary>
+    /// Moves each centroid to the mean of its assigned pixels.
+    /// </summary>
+    /// <returns>True if at least one centroid moved.</returns>
+    private bool UpdateCentroids(int[,] centroids, int[] assignment)
+    {
+        // 'long' sums prevent integer overflow for very large images
+        var sums = new long[_colorCount, Channels];
+        var counts = new int[_colorCount];
+
+        for (int i = 0; i < assignment.Length; i++)
+        {
+            int c = assignment[i];
+            counts[c]++;
+            for (int ch = 0; ch < Channels; ch++)
+                sums[c, ch] += _imageData[i, ch];
         }
 
-        int index = 0;
-        for (int i = 0; i < newImageData.GetLength(0); i++)
+        bool changed = false;
+        for (int c = 0; c < _colorCount; c++)
         {
-            for (int k = 0; k < newImageData.GetLength(1); k++)
+            // Empty cluster: keep the old centroid (avoids division by zero)
+            if (counts[c] == 0) continue;
+
+            for (int ch = 0; ch < Channels; ch++)
             {
-                for (int l = 0; l < 3; l++)
-                {
-                    newImageData[i, k, l] = DataPoints[index][l];
-                }
-                index++;
+                int mean = (int)Math.Round((double)sums[c, ch] / counts[c]);
+                if (mean == centroids[c, ch]) continue;
+
+                centroids[c, ch] = mean;
+                changed = true;
             }
         }
+
+        return changed;
     }
 
     /// <summary>
-    /// Adds new Cluster to cluster List, Gets Centroids foreach cluster
-    /// Adds [r,g,b] values of each Pixel to DataPoints List
+    /// Replaces each pixel with the color of its centroid and converts the
+    /// flat pixel list back into the [width, height, channel] array.
     /// </summary>
-    public void CreateCluster()
+    private void WriteResultImage(int[,] centroids, int[] assignment)
     {
-        for (int i = 0; i < Colorcount; i++)
-        {
-            //Add Cluster to clusters List
-            clusters.Add(new Cluster());
-        }
-        foreach (var cluster in clusters)
-        {
-            //Get Centroids for each cluster
-            cluster.GetCentroids(ImageData);
-        }
-        for (int i = 0; i < ImageData.GetLength(0); i++) //Add datapoints to list
-            DataPoints.Add(GetDatapoint(i));
-    }
+        int width = NewImageData.GetLength(0);
+        int height = NewImageData.GetLength(1);
+        int index = 0; // same pixel order as the flattening in ImageManager
 
-    /// <summary>
-    /// Gets [r,g,b] values of pixel i in 2Dim.Array ImageData
-    /// </summary>
-    /// <param name="i">pixel at point i</param>
-    /// <returns>byte array of [r,g,b]</returns>
-    private byte[] GetDatapoint(int i)
-    {
-        var dataPoint = new byte[3];
-
-        for (int j = 0; j < 3; j++)
+        for (int x = 0; x < width; x++)
         {
-            dataPoint[j] = ImageData[i, j];
-        }
-        return dataPoint;
-    }
-
-    /// <summary>
-    /// Assign DataPoints ([r,g,b] values) to Nearest cluster
-    /// </summary>
-    public void GetCluster()
-    {
-        for (int i = 0; i < ImageData.GetLength(0); i++)
-        {
-            //Get Nearest Cluster for each Pixel and add Pixel to its ImagePoints
-            Cluster selected = GetNearestCluster(DataPoints[i]);
-            selected.ImagePoints.Add(DataPoints[i]);
-        }
-    }
-
-    /// <summary>
-    /// Gets cluster with smallest EuclidDistance for given dataPoint
-    /// </summary>
-    /// <returns>nearest Cluster</returns>
-    private Cluster GetNearestCluster(byte[] dataPoint)
-    {
-        //set min Distance to Max value
-        double minDistance = double.MaxValue;
-        Cluster nearestCluster = clusters[0];
-        foreach (Cluster cluster in clusters)
-        {
-            //Calculate distance from datapoint to each Centroid
-            double distance = GetEuclidDistance(cluster.Centroid, dataPoint);
-            if (distance < minDistance)
+            for (int y = 0; y < height; y++, index++)
             {
-                minDistance = distance;
-                nearestCluster = cluster;
+                for (int ch = 0; ch < Channels; ch++)
+                    NewImageData[x, y, ch] = (byte)centroids[assignment[index], ch];
             }
         }
-        return nearestCluster;
-    }
-
-    /// <summary>
-    /// Calculates the EuclidDistance between two given Points
-    /// </summary>
-    private static double GetEuclidDistance(byte[] point1, byte[] point2)
-    {
-        double sum = 0;
-        for (int i = 0; i < point1.Length; i++) //point1.Length = 3
-        {
-            double diff = point1[i] - point2[i];
-            sum += diff * diff;
-        }
-        return Math.Sqrt(sum);
-    }
-}
-
-public class Cluster
-{
-    public byte[] Centroid = new byte[3];
-    public HashSet<byte[]> ImagePoints = new(); //HashSet to prevent duplicates
-
-    private readonly Random random = new();
-
-    /// <summary>
-    /// get random centroid (DataPoint) of given Picture
-    /// </summary>
-    /// <param name="imageData">needed for Length</param>
-    public void GetCentroids(byte[,] imageData)
-    {
-        //a = random pixel number
-        int a = random.Next(0, imageData.GetLength(0));
-        for (int k = 0; k < 3; k++)
-            Centroid[k] = imageData[a, k];
-    }
-
-    /// <summary>
-    /// Move centroid to center
-    /// </summary>
-    public void MoveCentroids()
-    {
-        Centroid = CalculateCenter();
-    }
-
-    /// <summary>
-    /// Calculate Center of the ImagePoints of cluster
-    /// </summary>
-    public byte[] CalculateCenter()
-    {
-        //leeres Cluster: Zentrum behalten (sonst Division durch 0)
-        if (ImagePoints.Count == 0) return Centroid;
-
-        //calculate center of ImagePoints
-        var sumxyz = new int[3];
-        foreach (var points in ImagePoints)
-        {
-            for (int i = 0; i < 3; i++)
-            {
-                sumxyz[i] += points[i];
-            }
-        }
-        //divide by Count for center of gravity
-        for (int i = 0; i < 3; i++)
-            sumxyz[i] /= ImagePoints.Count;
-
-        return sumxyz.Select(x => (byte)x).ToArray();
     }
 }
